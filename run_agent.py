@@ -29,6 +29,60 @@ import json
 import logging
 logger = logging.getLogger(__name__)
 import os
+
+
+# === Cloudflare bypass for chatgpt.com/backend-api/codex ===
+# ChatGPT's Codex backend is protected by Cloudflare, which issues JS challenges
+# to clients that don't present the headers used by the official Rust Codex CLI.
+# Hermes uses the Python openai SDK whose default User-Agent triggers the
+# challenge. This installs an httpx send() wrapper that injects the three
+# headers official codex_cli_rs sends: User-Agent, originator, and
+# ChatGPT-Account-Id (decoded from the OAuth JWT). See PR #6391 / PR #5169.
+def _install_chatgpt_header_injector():
+    import httpx as _httpx
+    import json as _json
+    import base64 as _b64
+
+    _orig_send = _httpx.Client.send
+    _orig_async_send = _httpx.AsyncClient.send
+
+    def _extract_account_id(auth_value: str) -> str:
+        try:
+            tok = auth_value.split(" ", 1)[-1] if auth_value else ""
+            if not tok or tok.count(".") < 2:
+                return ""
+            payload = _json.loads(_b64.urlsafe_b64decode(tok.split(".")[1] + "=="))
+            return payload.get("https://api.openai.com/auth", {}).get("chatgpt_account_id", "") or ""
+        except Exception:
+            return ""
+
+    def _patch_request(req):
+        try:
+            host = str(req.url.host or req.url).lower()
+            if "chatgpt.com" not in host:
+                return
+            req.headers["User-Agent"] = "codex_cli_rs/0.42.0"
+            req.headers["originator"] = "codex_cli_rs"
+            if "ChatGPT-Account-Id" not in req.headers and "chatgpt-account-id" not in {k.lower() for k in req.headers.keys()}:
+                acct = _extract_account_id(req.headers.get("Authorization", ""))
+                if acct:
+                    req.headers["ChatGPT-Account-Id"] = acct
+        except Exception as e:
+            logger.warning("CF header injector failed: %s", e)
+
+    def _wrapped_send(self, request, **kwargs):
+        _patch_request(request)
+        return _orig_send(self, request, **kwargs)
+
+    async def _wrapped_async_send(self, request, **kwargs):
+        _patch_request(request)
+        return await _orig_async_send(self, request, **kwargs)
+
+    _httpx.Client.send = _wrapped_send
+    _httpx.AsyncClient.send = _wrapped_async_send
+
+_install_chatgpt_header_injector()
+# === End Cloudflare bypass ===
 import random
 import re
 import sys
